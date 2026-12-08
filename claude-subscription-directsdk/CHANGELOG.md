@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The provider shows as **Claude Code (subscription)** in `hermes model` and editor model pickers, instead of "Claude Subscription DirectSDK (Experimental)": pickers render `<provider> · <model>`, and a narrow ACP dropdown cut the 44-character label's model ids off, so this provider's models could not be told apart. The provider id (`claude-subscription-directsdk-experimental`) is unchanged, so config, credential pools and saved model choices keep working; the description still says experimental (#699).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
