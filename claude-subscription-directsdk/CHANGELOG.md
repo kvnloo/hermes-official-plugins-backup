@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `hermes auth status` puts a rate-limited config-directory login back in rotation when Claude Code's usage check shows every account-wide plan window (5-hour, weekly) under 100%, so a window that reopened early (a reset credit, an early reset) no longer stays benched until the old reset time or a manual `hermes auth reset`. A `claude setup-token` login is not checked (Claude Code reports no usage for a token), and a check that gives no answer leaves the bench as it was (#690).
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
