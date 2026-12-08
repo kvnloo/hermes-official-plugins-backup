@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from pm import install_hint
 import asyncio
-import collections
 import contextlib
 import json
 import logging
@@ -53,7 +52,7 @@ from .constants import (
     API_BASE, TOKEN_URL, GATEWAY_URL_PATH, DEFAULT_API_TIMEOUT, FILE_UPLOAD_TIMEOUT,
     CONNECT_TIMEOUT_SECONDS, RECONNECT_BACKOFF, MAX_RECONNECT_ATTEMPTS, RATE_LIMIT_DELAY,
     QUICK_DISCONNECT_THRESHOLD, MAX_QUICK_DISCONNECT_COUNT, MAX_MESSAGE_LENGTH,
-    DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, SENT_IDS_MAXLEN, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
+    DEDUP_WINDOW_SECONDS, DEDUP_MAX_SIZE, MSG_TYPE_TEXT, MSG_TYPE_MARKDOWN, MSG_TYPE_MEDIA,
     MSG_TYPE_INPUT_NOTIFY, MEDIA_TYPE_IMAGE, MEDIA_TYPE_VIDEO, MEDIA_TYPE_VOICE, MEDIA_TYPE_FILE)
 from .utils import coerce_list as _coerce_list, build_user_agent, describe_connect_proxy_error
 from .chunked_upload import (
@@ -187,7 +186,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._pending_responses: dict[str, asyncio.Future] = {}  # request/response correlation
         self._dedup = MessageDeduplicator(max_size=DEDUP_MAX_SIZE, ttl_seconds=DEDUP_WINDOW_SECONDS)
         self._last_msg_id: dict[str, str] = {}  # last inbound message ID per chat (send_typing)
-        self._sent_message_ids: dict[str, collections.deque[str]] = {}  # chat_id → recent real QQ ids (recall)
         self._typing_sent_at: dict[str, float] = {}  # typing debounce: chat_id → last send_typing ts
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
@@ -1411,9 +1409,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=False, error=f"Unknown chat type for {chat_id}")
         for attempt in range(3):
             try:
-                result = await sender(chat_id, content, reply_to)
-                self._record_sent_message_id(chat_id, result)
-                return result
+                return await sender(chat_id, content, reply_to)
             except Exception as exc:
                 last_exc = exc
                 if any(k in str(exc).lower() for k in self._PERMANENT_SEND_ERRORS + ("bad request",)):
@@ -1478,22 +1474,6 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     # ── Message recall ──
 
-    def _record_sent_message_id(self, chat_id: str, result: SendResult) -> None:
-        """Remember the real QQ id of a sent message so it can be recalled later
-        (delete_message). _post_message falls back to a random uuid when the API
-        response lacks ``id`` — only track ids that actually came from QQ."""
-        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
-        real_id = raw.get("id")
-        if not (result.success and real_id and str(real_id) == result.message_id):
-            return
-        self._sent_message_ids.setdefault(
-            chat_id, collections.deque(maxlen=SENT_IDS_MAXLEN)).append(str(real_id))
-
-    def last_sent_message_id(self, chat_id: str) -> Optional[str]:
-        """Most recent real QQ message id sent to *chat_id*, or None."""
-        ids = self._sent_message_ids.get(chat_id)
-        return ids[-1] if ids else None
-
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         """Recall a message via ``DELETE /v2/{users|groups}/{chat_id}/messages/{message_id}``
         (HTTP 200, empty body). QQ only recalls messages younger than ~2 minutes
@@ -1528,9 +1508,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 success=False, error=f"Inline keyboards not supported for chat_type {chat_type!r}", retryable=False)
         truncated = self.format_message(content)[: self.MAX_MESSAGE_LENGTH]
         try:
-            result = await sender(chat_id, truncated, reply_to, keyboard=keyboard)
-            self._record_sent_message_id(chat_id, result)
-            return result
+            return await sender(chat_id, truncated, reply_to, keyboard=keyboard)
         except Exception as exc:
             logger.error("[%s] send_with_keyboard failed: %s", self._log_tag, exc)
             return SendResult(success=False, error=str(exc) or type(exc).__name__)
@@ -1642,9 +1620,7 @@ class QQAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 body["content"] = caption[: self.MAX_MESSAGE_LENGTH]
             if reply_to:
                 body["msg_id"] = reply_to
-            result = await self._post_message(self._messages_path(chat_type, chat_id), body)
-            self._record_sent_message_id(chat_id, result)
-            return result
+            return await self._post_message(self._messages_path(chat_type, chat_id), body)
         except UploadDailyLimitExceededError as exc:
             # Non-retryable quota hit; give the model actionable text.
             logger.warning("[%s] Daily upload limit exceeded for %s (%s)", self._log_tag, exc.file_name, exc.file_size_human)
