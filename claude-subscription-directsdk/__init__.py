@@ -308,6 +308,9 @@ profile.auth_handler = _login_pool.auth_handler
 # Hermes' app runs `claude auth login` (login_args, above) for the user, and adds more accounts by running it with
 # this variable set to a fresh folder; `auth_handler("add")` then pools that folder (the `hermes auth add` row).
 profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
+# A signed-out config-directory login that was signed in again outside Hermes rejoins rotation on the next request,
+# instead of failing every run (a daily cron job) until a manual `hermes auth reset`. Ignored by older cores.
+profile.recheck_signed_out = _login_pool.recheck_signed_out
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the
