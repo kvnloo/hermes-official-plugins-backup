@@ -311,6 +311,10 @@ profile.login_dir_env_var = "CLAUDE_CONFIG_DIR"
 # This provider serves Claude Code's login, so Hermes' built-in `anthropic` provider stops borrowing it while the
 # plugin is enabled: no second "Claude" entry signed in through it, no requests billed to its extra usage.
 profile.serves_cli_logins = ("claude_code",)
+# A signed-out config-directory login that was signed in again outside Hermes rejoins rotation on the next request
+# that finds every pooled login out, instead of failing until `hermes auth status` or `hermes auth reset`. Core calls
+# this only before refusing such a pool; older cores never call it.
+profile.recheck_signed_out = _login_pool.recheck_signed_out
 register_provider(profile)
 
 # The provider stays registered when Claude Code is missing so `hermes model` can show the

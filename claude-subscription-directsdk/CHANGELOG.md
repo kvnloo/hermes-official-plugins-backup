@@ -5,6 +5,7 @@
 ### Fixed
 
 - With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.
+- A pooled Claude config-directory login that went signed out (a login that hit its time limit) and was then signed in again with `CLAUDE_CONFIG_DIR=<dir> claude auth login` rejoins rotation on the next request that finds every pooled login out, checked with the same offline `claude auth status` as `hermes auth status`. Before, it stayed out until a manual `hermes auth status` or `hermes auth reset`, so a scheduled job kept failing with "Every login in this profile's … credential pool is signed out" on a login that was already fixed. Needs a Hermes core with the `recheck_signed_out` provider hook; older cores ignore it.
 
 ## [0.5.5] - 2026-12-13
 
