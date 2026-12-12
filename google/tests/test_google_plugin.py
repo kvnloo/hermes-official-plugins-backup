@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-from pathlib import Path
 import shutil
 import sys
 
@@ -348,3 +347,147 @@ def test_expired_7day_grant_surfaces_clean_relogin_in_status_and_desktop(tmp_pat
     assert "hermes auth add google-ai-ultra" in out
     assert "legacy pilot" not in out.lower()
     assert "oauth" not in out.lower()
+
+
+def test_classify_profile_api_error_allows_explicit_fallback_and_attaches_reset_context(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    ep = load_plugin_module("error_policy")
+    monkeypatch.setattr(ep, "_core_supports_nonretryable_rate_limit_fallback", lambda: True)
+
+    # 1. Live monthly allowance 429 with long Retry-After: non-retryable, explicit fallback allowed,
+    #    quota_exhausted=True, and absolute reset_at computed from reset_after_s.
+    before = time.time()
+    decision = ep.classify_google_error(
+        429,
+        {"error": {"code": "too_many_requests", "message": "You've reached your monthly Google AI Ultra allowance."}},
+        retry_after="7200",
+        model="gemini-4-neon",
+    )
+    err = ep.error_from_decision(decision)
+    verdict = ep.classify_profile_api_error(err, status_code=429, model="gemini-4-neon")
+    after = time.time()
+
+    assert verdict is not None
+    assert verdict["reason"] == "rate_limit"
+    assert verdict["retryable"] is False
+    assert verdict["should_rotate_credential"] is False
+    assert verdict["should_fallback"] is True
+    assert verdict["error_context"]["google_error_kind"] == "allowance_limit"
+    assert verdict["error_context"]["quota_exhausted"] is True
+    assert before + 7200 <= verdict["error_context"]["reset_at"] <= after + 7200
+
+    # 2. Cached local cooldown decision (no HTTP response) preserves should_fallback=True + reset_at.
+    now = [1000.0]
+    tracker = ep.QuotaCooldownTracker(clock=lambda: now[0])
+    tracker.record_allowance_limit("gemini-4-neon", decision.reset_after_s, account_scope="acct-1")
+    cached_decision = tracker.active_decision("gemini-4-carbon", account_scope="acct-1")
+    assert cached_decision is not None
+    assert cached_decision.should_fallback is True
+    cached_err = ep.error_from_decision(cached_decision, from_cooldown=True)
+    cached_verdict = ep.classify_profile_api_error(cached_err, status_code=429, model="gemini-4-carbon")
+    assert cached_verdict is not None
+    assert cached_verdict["should_fallback"] is True
+    assert cached_verdict["retryable"] is False
+    assert cached_verdict["error_context"]["from_cooldown"] is True
+    assert cached_verdict["error_context"]["quota_exhausted"] is True
+    assert "reset_at" in cached_verdict["error_context"]
+
+    # 3. Monthly allowance without Retry-After >= 300s omits reset_at while still setting quota_exhausted.
+    short_decision = ep.classify_google_error(
+        429,
+        {"error": {"code": "too_many_requests", "message": "You've reached your monthly Google AI Ultra allowance."}},
+        retry_after="30",
+        model="gemini-4-neon",
+    )
+    short_verdict = ep.classify_profile_api_error(ep.error_from_decision(short_decision), status_code=429)
+    assert short_verdict is not None
+    assert short_verdict["should_fallback"] is True
+    assert short_verdict["error_context"]["quota_exhausted"] is True
+    assert "reset_at" not in short_verdict["error_context"]
+
+    # 4. Raw exception path (no .details) honors response Retry-After headers and attaches reset_at.
+    raw_err = SimpleNamespace(
+        status_code=429,
+        response=SimpleNamespace(headers={"Retry-After": "3600"}),
+    )
+    raw_before = time.time()
+    raw_verdict = ep.classify_profile_api_error(
+        raw_err,
+        status_code=429,
+        body={"error": {"code": "too_many_requests", "message": "You've reached your monthly Google AI Ultra allowance."}},
+        model="gemini-4-neon",
+    )
+    raw_after = time.time()
+    assert raw_verdict is not None
+    assert raw_verdict["reason"] == "rate_limit"
+    assert raw_verdict["retryable"] is False
+    assert raw_verdict["should_fallback"] is True
+    assert raw_verdict["error_context"]["quota_exhausted"] is True
+    assert raw_before + 3600 <= raw_verdict["error_context"]["reset_at"] <= raw_after + 3600
+
+    # 5. _allowance_error_context rejects bool, non-finite, and non-positive reset_after_s values.
+    for bad_reset in (True, False, float("inf"), float("nan"), 0, -5):
+        ctx: dict[str, object] = {}
+        ep._allowance_error_context(ctx, kind="allowance_limit", reset_after_s=bad_reset)
+        assert ctx == {"quota_exhausted": True}
+
+    # 6. Provider/account-level failures allow explicit fallback; request-shape 400s still decline it.
+    for status, body, expected_kind, expected_reason in (
+        (401, {"error": {"message": "Request had invalid authentication credentials."}}, "unauthorized", "auth"),
+        (402, {"error": {"message": "Google AI Ultra required."}}, "not_entitled", "billing"),
+        (403, {"error": {"message": "Plan not eligible."}}, "not_entitled", "billing"),
+        (
+            403,
+            {"error": {"message": "Request had insufficient authentication scopes.", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}},
+            "scope_missing",
+            "auth_permanent",
+        ),
+        (
+            403,
+            {"error": {"message": "Generative Language API has not been used.", "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED"}]}},
+            "client_or_api_disabled",
+            "auth_permanent",
+        ),
+        (404, {"error": {"message": "Model not found."}}, "not_found", "model_not_found"),
+        (429, {"error": {"message": "Too many requests per minute."}}, "rate_limited", "rate_limit"),
+        (
+            429,
+            {"error": {"message": "Quota exceeded for metric, limit: 0", "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaValue": "0"}]}]}},
+            "model_unavailable",
+            "model_not_found",
+        ),
+        (503, {"error": {"message": "Service temporarily unavailable."}}, "transient", "overloaded"),
+        (504, {"error": {"message": "Deadline exceeded."}}, "transient", "timeout"),
+        (400, {"error": {"message": "User location is not supported for the API use."}}, "unsupported_location", "region_blocked"),
+        (400, {"error": {"message": "Model is not supported for per-user quota."}}, "model_unavailable", "model_not_found"),
+    ):
+        d = ep.classify_google_error(status, body, model="gemini-4-neon")
+        assert d.kind == expected_kind, f"unexpected kind for {status}: {d.kind}"
+        assert d.failover_reason == expected_reason, f"unexpected failover_reason for {status} {d.kind}: {d.failover_reason}"
+        assert d.should_fallback is True, f"expected should_fallback=True for {status} {d.kind}"
+
+    for body in (
+        {"error": {"message": "Invalid value at 'generationConfig.temperature'."}},
+        {"error": {"message": "Stored interactions with previous_interaction_id are not supported."}},
+    ):
+        d = ep.classify_google_error(400, body, model="gemini-4-neon")
+        assert d.should_fallback is False, f"expected should_fallback=False for 400 {d.kind}"
+        v = ep.classify_profile_api_error(ep.error_from_decision(d), status_code=400)
+        assert v is not None and v["should_fallback"] is False
+
+    # 7. Backward-compatibility guard: on Hermes cores lacking non-retryable rate_limit fallback support,
+    #    allowance_limit declines fallback so users without fallback_providers keep fail-fast zero-retry behavior.
+    monkeypatch.setattr(ep, "_core_supports_nonretryable_rate_limit_fallback", lambda: False)
+    old_core_details = ep.classify_profile_api_error(err, status_code=429, model="gemini-4-neon")
+    old_core_raw = ep.classify_profile_api_error(
+        raw_err,
+        status_code=429,
+        body={"error": {"code": "too_many_requests", "message": "You've reached your monthly Google AI Ultra allowance."}},
+        model="gemini-4-neon",
+    )
+    assert old_core_details is not None and old_core_details["should_fallback"] is False
+    assert old_core_raw is not None and old_core_raw["should_fallback"] is False
+    assert old_core_details["error_context"]["quota_exhausted"] is True
+    assert "reset_at" in old_core_details["error_context"]

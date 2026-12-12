@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import re
 import threading
 import time
@@ -281,7 +282,7 @@ def classify_google_error(
             retryable=False,
             failover_reason="auth",
             should_rotate_credential=True,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -301,7 +302,7 @@ def classify_google_error(
             upgrade_url=UPGRADE_URL,
             failover_reason="billing",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -321,7 +322,7 @@ def classify_google_error(
             retryable=False,
             failover_reason="model_not_found",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -343,7 +344,7 @@ def classify_google_error(
             backoff_schedule=TRANSIENT_BACKOFF_SCHEDULE,
             failover_reason=reason,
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -406,7 +407,7 @@ def _classify_429(
             retryable=False,
             failover_reason="model_not_found",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -433,7 +434,7 @@ def _classify_429(
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -452,7 +453,7 @@ def _classify_429(
         max_retries=MAX_RPM_RETRIES,
         failover_reason="rate_limit",
         should_rotate_credential=False,
-        should_fallback=False,
+        should_fallback=True,
         raw_code=raw_code,
         error_reason=error_reason,
     )
@@ -477,9 +478,9 @@ def _classify_400(
             ),
             model=model,
             retryable=False,
-            failover_reason="format_error",
+            failover_reason="region_blocked",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -517,7 +518,7 @@ def _classify_400(
             retryable=False,
             failover_reason="model_not_found",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -560,7 +561,7 @@ def _classify_403(
             retryable=False,
             failover_reason="auth_permanent",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -580,7 +581,7 @@ def _classify_403(
             retryable=False,
             failover_reason="auth_permanent",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code=raw_code,
             error_reason=error_reason,
         )
@@ -596,7 +597,7 @@ def _classify_403(
         upgrade_url=UPGRADE_URL,
         failover_reason="billing",
         should_rotate_credential=False,
-        should_fallback=False,
+        should_fallback=True,
         raw_code=raw_code,
         error_reason=error_reason,
     )
@@ -687,7 +688,7 @@ class QuotaCooldownTracker:
             alternates=(),
             failover_reason="rate_limit",
             should_rotate_credential=False,
-            should_fallback=False,
+            should_fallback=True,
             raw_code="too_many_requests",
         )
 
@@ -764,6 +765,36 @@ def build_per_user_quota_error(
     return decision, error_from_decision(decision, response=response)
 
 
+def _core_supports_nonretryable_rate_limit_fallback() -> bool:
+    """Only Hermes cores exposing ``providers.base.SUPPORTS_NONRETRYABLE_RATE_LIMIT_FALLBACK``
+    honor ``retryable=False, should_fallback=True`` on ``rate_limit`` without falling back into
+    same-provider backoff retries on older cores (pre-#168789)."""
+    try:
+        import providers.base as providers_base
+    except Exception:
+        return False
+    return bool(getattr(providers_base, "SUPPORTS_NONRETRYABLE_RATE_LIMIT_FALLBACK", False))
+
+
+def _allowance_error_context(
+    context: dict[str, Any],
+    *,
+    kind: str,
+    reset_after_s: Any,
+) -> dict[str, Any]:
+    """Attach Hermes quota/cooldown hints for monthly allowance exhaustion."""
+    if kind == "allowance_limit":
+        context["quota_exhausted"] = True
+        if (
+            not isinstance(reset_after_s, bool)
+            and isinstance(reset_after_s, (int, float))
+            and math.isfinite(reset_after_s)
+            and reset_after_s > 0
+        ):
+            context["reset_at"] = time.time() + float(reset_after_s)
+    return context
+
+
 def classify_profile_api_error(
     error: Any,
     *,
@@ -776,19 +807,31 @@ def classify_profile_api_error(
     """``ProviderProfile.classify_api_error`` hook for Google AI Ultra plan failures.
 
     Ensures monthly allowance limits, plan eligibility rejections, region blocks, and unsupported
-    models pause cleanly without blind retries or silent provider failover.
+    models avoid blind retries while allowing the user's explicitly configured ``fallback_providers``
+    chain to take over (request-shape 400s still decline fallback). On older Hermes cores lacking
+    non-retryable ``rate_limit`` fallback support, ``allowance_limit`` conservatively declines
+    fallback so users without ``fallback_providers`` keep fail-fast zero-retry behavior.
     """
     details = getattr(error, "details", None)
     if isinstance(details, dict) and details.get("kind") and details.get("failover_reason"):
-        context: dict[str, Any] = {"google_error_kind": details["kind"]}
+        kind = str(details["kind"])
+        context: dict[str, Any] = {"google_error_kind": kind}
         for key in ("pool", "reset_after_s", "retry_after_s", "upgrade_url", "alternates", "from_cooldown"):
             if details.get(key) is not None:
                 context[key] = details[key]
+        _allowance_error_context(
+            context,
+            kind=kind,
+            reset_after_s=details.get("reset_after_s"),
+        )
+        should_fallback = bool(details.get("should_fallback", False))
+        if kind == "allowance_limit" and not _core_supports_nonretryable_rate_limit_fallback():
+            should_fallback = False
         return {
             "reason": details["failover_reason"],
             "retryable": bool(details.get("retryable", False)),
             "should_rotate_credential": bool(details.get("should_rotate_credential", False)),
-            "should_fallback": bool(details.get("should_fallback", False)),
+            "should_fallback": should_fallback,
             "error_context": context,
         }
 
@@ -796,6 +839,11 @@ def classify_profile_api_error(
     if status is None:
         return None
     retry_after = getattr(error, "retry_after", None)
+    if retry_after is None:
+        resp = getattr(error, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+        if isinstance(headers, Mapping) or hasattr(headers, "get"):
+            retry_after = headers.get("retry-after") or headers.get("Retry-After")
     payload = body if body is not None else ({"error": {"code": error_code or "", "message": message or str(error)}})
     decision = classify_google_error(status, payload, retry_after, model=model)
     if not decision.failover_reason:
@@ -811,10 +859,18 @@ def classify_profile_api_error(
         context["upgrade_url"] = decision.upgrade_url
     if decision.alternates:
         context["alternates"] = list(decision.alternates)
+    _allowance_error_context(
+        context,
+        kind=decision.kind,
+        reset_after_s=decision.reset_after_s,
+    )
+    should_fallback = decision.should_fallback
+    if decision.kind == "allowance_limit" and not _core_supports_nonretryable_rate_limit_fallback():
+        should_fallback = False
     return {
         "reason": decision.failover_reason,
         "retryable": decision.retryable,
         "should_rotate_credential": decision.should_rotate_credential,
-        "should_fallback": decision.should_fallback,
+        "should_fallback": should_fallback,
         "error_context": context,
     }
