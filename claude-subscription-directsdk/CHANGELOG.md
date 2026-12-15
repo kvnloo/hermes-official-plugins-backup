@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The usage check (`extra_usage: stop` or `ask`, and `/usage`) and the model list no longer kill Claude Code while it refreshes your login. A check that ran out of time just after the access token expired could stop Claude Code after the server had replaced the refresh token but before Claude Code saved the new one, and every later message then said no Claude login was found until you signed in again. A check that runs out of time during a refresh now waits for the refresh to finish, for at most a minute, then gives the answer its usual time again (#864).
 - With this plugin enabled, Hermes' built-in **Anthropic** provider stops borrowing your Claude Code login (needs a Hermes with hermes-agent#169233). Before, both showed as signed in with the same models, and picking a model under **Anthropic** billed extra usage instead of your plan. To keep the built-in provider too, give it a login of its own with `hermes auth add anthropic`.
 
 ## [0.5.5] - 2026-12-13
